@@ -1,0 +1,17 @@
+# окружение
+.venv/
+__pycache__/
+*.pyc
+
+# результаты прогонов, скачанные эталоны, кеши инференса
+output/
+**/.ov_cache/
+
+# большие/скачиваемые модели — регенерируются через export_model.py
+models/whisper-small-ov/
+models/whisper-medium-ov/
+models/pyannote-segmentation/
+models/wespeaker/cohort.npy
+
+# тестовая запись — не для публикации (см. README про проверку на своих записях)
+input_sample.aac
