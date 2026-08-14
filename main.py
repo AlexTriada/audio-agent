@@ -222,6 +222,11 @@ def main() -> int:
         diar_device, diar_note = "не использовалось", "диаризация отключена"
         diar_confidence: float | None = None
         if diarize_on:
+            # Своё устройство, не обязательно то же, что у ASR: у Whisper-medium
+            # (quality: normal) устройство GPU (NPU молча возвращает пустой
+            # текст), но диаризация на NPU даёт лучший DER — сдвигать её вслед
+            # за ASR не нужно (см. diarization.device в config.yaml).
+            diar_device_setting = cfg["diarization"].get("device") or device.selected
             if embedding_model == "community1":
                 method = "pyannote community-1 (плотная сегментация + WeSpeakerResNet34 + VBx)"
                 diar_model_dir = Path(cfg["diarization"].get("community1_model_dir", "./models/community1"))
@@ -229,11 +234,11 @@ def main() -> int:
                 method = ("pyannote segmentation + WeSpeaker ECAPA" if diarize_backend == "neural"
                           else "энергетический VAD + WeSpeaker ECAPA")
                 diar_model_dir = Path(cfg["diarization"]["model_dir"])
-            step(f"[4/5] Разделение говорящих на {device.selected} ({method})...")
+            step(f"[4/5] Разделение говорящих на {diar_device_setting} ({method})...")
             try:
                 result = diarize_npu(
                     audio.samples, speech, diar_model_dir,
-                    device=device.selected,
+                    device=diar_device_setting,
                     num_speakers=args.num_speakers or cfg["diarization"]["num_speakers"],
                     max_speakers=cfg["diarization"]["max_speakers"],
                     threshold=cfg["diarization"]["threshold"],
