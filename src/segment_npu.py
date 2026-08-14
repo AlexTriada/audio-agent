@@ -262,6 +262,57 @@ def _compile_model(model_path: Path, device: str):
     return compiled
 
 
+def infer_batch(compiled, inputs_list: list) -> list:
+    """
+    Прогоняет список входов через `compiled` асинхронной очередью OpenVINO
+    вместо вызова `compiled(inputs)` по одному синхронно в цикле.
+
+    Зачем: между синхронными вызовами NPU простаивает, пока CPU готовит
+    следующий вход (softmax/argmax декодирования, fbank, интерполяция
+    маски — своя арифметика на numpy, не NPU) — на профиле загрузки видна
+    рваная полка 20-60% вместо стабильной. `AsyncInferQueue` держит
+    несколько инференсов внахлёст (пул `InferRequest`), пока CPU готовит
+    следующий вход параллельно уже идущему инференсу. Численно результат
+    тот же (проверено: max|sync - async| = 0.0 на реальной NPU), это
+    только про загрузку устройства.
+
+    `inputs_list` — список входов в форме, которую принимает `compiled(...)`
+    (список массивов на все входы модели), по одному элементу на вызов.
+    Возвращает список первых выходов модели в том же порядке.
+
+    На фейковых объектах в тестах (без настоящего OpenVINO CompiledModel)
+    `AsyncInferQueue` сконструировать нельзя — pybind11 тут же поднимает
+    TypeError, и это откат на прежний путь: синхронный вызов в цикле,
+    тот же, что был до этой функции.
+    """
+    if not inputs_list:
+        return []
+    try:
+        import openvino as ov
+        queue = ov.AsyncInferQueue(compiled, jobs=0)
+    except TypeError:
+        output = compiled.output(0)
+        return [compiled(inputs)[output] for inputs in inputs_list]
+
+    results: list = [None] * len(inputs_list)
+    errors: list[Exception] = []
+
+    def _callback(request, idx):
+        try:
+            results[idx] = request.get_output_tensor(0).data.copy()
+        except Exception as e:  # pragma: no cover — не должно случаться на живой модели
+            errors.append(e)
+
+    queue.set_callback(_callback)
+    for i, inputs in enumerate(inputs_list):
+        queue.start_async(inputs, userdata=i)
+    queue.wait_all()
+
+    if errors:
+        raise errors[0]
+    return results
+
+
 def segment_speakers(
     audio: np.ndarray,
     model_dir: Path,

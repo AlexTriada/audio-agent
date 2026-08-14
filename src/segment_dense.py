@@ -42,6 +42,7 @@ from .segment_npu import (
     MODEL_FILENAME,
     SegmentationError,
     _compile_model,
+    infer_batch,
 )
 
 # Шаг между окнами — 10% длительности окна, как в pyannote.audio
@@ -98,7 +99,6 @@ def dense_segment(
     окна дополняются нулями от начала — модель требует статического входа.
     """
     compiled = _compile_model(Path(model_dir) / MODEL_FILENAME, device)
-    output = compiled.output(0)
 
     step_samples = max(1, int(round(step_s * sample_rate)))
     total = len(audio)
@@ -109,18 +109,22 @@ def dense_segment(
     if has_last_chunk:
         starts_samples.append(num_complete * step_samples)
 
-    probs: list[np.ndarray] = []
+    chunk_inputs = []
     for start_sample in starts_samples:
         chunk = audio[start_sample: start_sample + WINDOW_SAMPLES]
         if len(chunk) < WINDOW_SAMPLES:
             chunk = np.pad(chunk, (0, WINDOW_SAMPLES - len(chunk)))
-        try:
-            logits = compiled([chunk.reshape(1, 1, -1).astype(np.float32)])[output][0]
-        except Exception as e:
-            raise SegmentationError(f"Ошибка инференса сегментации на {device}: {e}") from e
-        probs.append(_softmax(logits.astype(np.float64)))
+        chunk_inputs.append([chunk.reshape(1, 1, -1).astype(np.float32)])
 
-    probs_arr = np.stack(probs)
+    # Асинхронная очередь вместо синхронного вызова по одному окну: при шаге
+    # 1с (перекрытие 90%) окон легко тысячи на длинную запись, и между
+    # синхронными вызовами NPU простаивал, пока CPU готовил следующий чанк.
+    try:
+        logits_list = infer_batch(compiled, chunk_inputs)
+    except Exception as e:
+        raise SegmentationError(f"Ошибка инференса сегментации на {device}: {e}") from e
+
+    probs_arr = np.stack([_softmax(logits[0].astype(np.float64)) for logits in logits_list])
     active = POWERSET[np.argmax(probs_arr, axis=-1)]
     starts = np.asarray(starts_samples, dtype=np.float64) / sample_rate
 

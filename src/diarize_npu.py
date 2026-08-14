@@ -264,7 +264,7 @@ def _diarize_community1(
     pyannote_pipeline = Pipeline.from_pretrained("pyannote/speaker-diarization-community-1")
 
     from .segment_dense import DEFAULT_STEP_S, dense_segment
-    from .segment_npu import SegmentationError
+    from .segment_npu import SegmentationError, infer_batch
 
     if segmentation_model_dir is None:
         raise DiarizationError(
@@ -302,7 +302,6 @@ def _diarize_community1(
 
     model_path = Path(model_dir) / COMMUNITY1_MODEL_FILENAME
     compiled = _compile_model(model_path, device, window_frames=COMMUNITY1_WINDOW_FRAMES)
-    output = compiled.output(0)
 
     window_samples = int(round(COMMUNITY1_WINDOW_S * sample_rate))
     seg_frame_times = frames.start + frames.duration / 2 + np.arange(dense.active.shape[1]) * frames.step
@@ -311,8 +310,14 @@ def _diarize_community1(
         COMMUNITY1_WINDOW_FRAMES * COMMUNITY1_EMBEDDING_MIN_SAMPLES / window_samples
     )
 
+    # Сначала собираем ВСЕ входы (fbank + маска — своя арифметика на CPU),
+    # потом одним проходом асинхронной очереди на NPU/GPU — не по одному
+    # синхронному вызову на каждую пару (окно, локальный говорящий), где
+    # устройство простаивало между вызовами, пока CPU готовил следующий вход.
     num_local = dense.active.shape[2]
     embeddings = np.full((dense.window_count, num_local, 256), np.nan, dtype=np.float64)
+    pending_inputs: list = []
+    pending_keys: list[tuple[int, int]] = []
     for w in range(dense.window_count):
         start_sample = int(round(dense.starts[w] * sample_rate))
         chunk = audio[start_sample: start_sample + window_samples]
@@ -337,12 +342,18 @@ def _diarize_community1(
                 fbank_frame_times, seg_frame_times, mask.astype(np.float32),
                 left=0.0, right=0.0,
             )[None, :].astype(np.float32)
-            try:
-                vector = compiled([features, weights])[output].reshape(-1)
-            except Exception as e:
-                raise DiarizationError(f"Ошибка инференса эмбеддингов (community1) на {device}: {e}") from e
-            if np.all(np.isfinite(vector)):
-                embeddings[w, local_id] = vector
+            pending_inputs.append([features, weights])
+            pending_keys.append((w, local_id))
+
+    try:
+        vectors = infer_batch(compiled, pending_inputs)
+    except Exception as e:
+        raise DiarizationError(f"Ошибка инференса эмбеддингов (community1) на {device}: {e}") from e
+
+    for (w, local_id), vector in zip(pending_keys, vectors):
+        vector = vector.reshape(-1)
+        if np.all(np.isfinite(vector)):
+            embeddings[w, local_id] = vector
 
     if np.sum(np.all(np.isfinite(embeddings), axis=-1)) < 2:
         return DiarizationResult(
