@@ -16,6 +16,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import src.diarize_npu as diarize_module  # noqa: E402
+import src.segment_dense as dense_module  # noqa: E402
 import src.segment_npu as segment_module  # noqa: E402
 from src.asr_npu import ASRSegment, drop_degenerate_repeats, is_usable_text  # noqa: E402
 from src.cluster import (  # noqa: E402
@@ -431,7 +432,7 @@ class _FakeCompiled:
 
 def test_diarization_pipeline_separates_two_voices(monkeypatch=None):
     original = diarize_module._compile_model
-    diarize_module._compile_model = lambda path, device: _FakeCompiled()
+    diarize_module._compile_model = lambda path, device, **kwargs: _FakeCompiled()
     try:
         rate = RATE
         # Чередование двух «голосов» с разным спектром.
@@ -462,7 +463,7 @@ def test_diarization_pipeline_separates_two_voices(monkeypatch=None):
 
 def test_diarization_single_voice_stays_single():
     original = diarize_module._compile_model
-    diarize_module._compile_model = lambda path, device: _FakeCompiled()
+    diarize_module._compile_model = lambda path, device, **kwargs: _FakeCompiled()
     try:
         audio = np.concatenate([_tone(3.0, 200), _silence(0.6), _tone(3.0, 200)])
         speech = detect_speech(audio, VadConfig())
@@ -624,6 +625,27 @@ def test_segmentation_trims_padding_of_last_window():
         segment_module._compile_model = original
 
 
+def test_dense_segment_last_window_continues_grid_not_end_aligned():
+    """
+    Регрессия: последнее окно раньше выравнивалось по концу записи (наша
+    самодеятельность), а должно продолжать обычную сетку шагов и
+    дополняться нулями справа — так делает их `Inference.slide()`
+    (unfold + F.pad хвоста, без сдвига старта назад). На AMI это стоило
+    0.5 п.п. DER (11.4% -> 10.9%, точное совпадение с PyTorch-эталоном).
+    """
+    original = dense_module._compile_model
+    dense_module._compile_model = lambda path, device: _FakeSegmentation()
+    try:
+        audio = _tone(13.5, 200)  # 216000 сэмплов: не делится на шаг 1с (16000) без остатка
+        result = dense_module.dense_segment(audio, Path("/nonexistent"), device="CPU")
+        starts_samples = np.rint(result.starts * RATE).astype(int).tolist()
+        assert starts_samples == [0, 16000, 32000, 48000, 64000], (
+            f"сетка стартов должна продолжаться регулярным шагом, получено {starts_samples}"
+        )
+    finally:
+        dense_module._compile_model = original
+
+
 def test_neural_backend_separates_voices_without_silence():
     """
     Сквозной прогон: голоса меняются без пауз, VAD видит один участок речи.
@@ -639,7 +661,7 @@ def test_neural_backend_separates_voices_without_silence():
     original_seg = segment_module._compile_model
     original_emb = diarize_module._compile_model
     segment_module._compile_model = lambda path, device: _FakeSegmentation()
-    diarize_module._compile_model = lambda path, device: _FakeCompiled()
+    diarize_module._compile_model = lambda path, device, **kwargs: _FakeCompiled()
     try:
         audio = np.concatenate([_tone(4.0, 180), _tone(4.0, 900), _tone(4.0, 180)])
         speech = detect_speech(audio, VadConfig())
@@ -672,7 +694,7 @@ def test_neural_backend_separates_voices_without_silence():
 def test_energy_backend_stays_the_default():
     """Поведение по умолчанию не должно измениться от появления neural."""
     original = diarize_module._compile_model
-    diarize_module._compile_model = lambda path, device: _FakeCompiled()
+    diarize_module._compile_model = lambda path, device, **kwargs: _FakeCompiled()
     try:
         audio = np.concatenate([
             _tone(3.0, 180), _silence(0.6), _tone(3.0, 900), _silence(0.6), _tone(3.0, 180),

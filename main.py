@@ -119,6 +119,11 @@ def build_parser() -> argparse.ArgumentParser:
                              "energy — по энергетическому VAD")
     parser.add_argument("--cluster-method", choices=["agglomerative", "hdbscan"],
                         help="как кластеризовать говорящих (по умолчанию — agglomerative)")
+    parser.add_argument("--embedding-model", choices=["ecapa", "community1"],
+                        help="модель эмбеддингов говорящих (по умолчанию — ecapa); community1 — "
+                             "честный перенос pyannote/speaker-diarization-community-1, точнее "
+                             "(DER 10.9%% против 12.6%% на AMI), но требует torch+pyannote.audio "
+                             "и huggingface-cli login — см. README")
     parser.add_argument("--use-umap", action="store_true",
                         help="снизить размерность перед hdbscan (только с --cluster-method hdbscan); "
                              "~15-25с на каждый запуск, полезно на многочасовых записях")
@@ -153,6 +158,7 @@ def main() -> int:
     diarize_backend = args.diarize_backend or cfg["diarization"]["backend"]
     segmentation_cfg = cfg["diarization"].get("segmentation", {})
     cluster_method = args.cluster_method or cfg["diarization"].get("cluster_method", "agglomerative")
+    embedding_model = args.embedding_model or cfg["diarization"].get("embedding_model", "ecapa")
     use_umap = args.use_umap or cfg["diarization"].get("use_umap", False)
     cohort_setting = args.cohort or cfg["diarization"].get("cohort_path")
     cohort_path = Path(cohort_setting) if cohort_setting else None
@@ -216,12 +222,17 @@ def main() -> int:
         diar_device, diar_note = "не использовалось", "диаризация отключена"
         diar_confidence: float | None = None
         if diarize_on:
-            method = ("pyannote segmentation + WeSpeaker ECAPA" if diarize_backend == "neural"
-                      else "энергетический VAD + WeSpeaker ECAPA")
+            if embedding_model == "community1":
+                method = "pyannote community-1 (плотная сегментация + WeSpeakerResNet34 + VBx)"
+                diar_model_dir = Path(cfg["diarization"].get("community1_model_dir", "./models/community1"))
+            else:
+                method = ("pyannote segmentation + WeSpeaker ECAPA" if diarize_backend == "neural"
+                          else "энергетический VAD + WeSpeaker ECAPA")
+                diar_model_dir = Path(cfg["diarization"]["model_dir"])
             step(f"[4/5] Разделение говорящих на {device.selected} ({method})...")
             try:
                 result = diarize_npu(
-                    audio.samples, speech, Path(cfg["diarization"]["model_dir"]),
+                    audio.samples, speech, diar_model_dir,
                     device=device.selected,
                     num_speakers=args.num_speakers or cfg["diarization"]["num_speakers"],
                     max_speakers=cfg["diarization"]["max_speakers"],
@@ -236,18 +247,22 @@ def main() -> int:
                     use_umap=use_umap,
                     cohort_path=cohort_path,
                     as_norm_threshold=as_norm_threshold,
+                    embedding_model=embedding_model,
                 )
                 speakers, diar_device, diar_note = result.segments, result.device, result.note
                 diar_confidence = result.confidence
-                if diarize_backend == "neural":
+                if diarize_backend == "neural" or embedding_model == "community1":
                     step(f"      Реплик найдено: {result.turn_count} (сегментация на "
                          f"{result.segmentation_device}); наложение речи: "
                          f"{result.overlap_seconds:.1f} с")
-                step(f"      Говорящих: {result.speaker_count}; окон эмбеддинга: {result.window_count}; "
-                     f"уверенность разделения: {result.confidence:.2f}")
-                if result.speaker_count > 1 and result.confidence < 0.25:
-                    step("      ВНИМАНИЕ: голоса разделены неуверенно. Если число "
-                         "говорящих известно, укажите --num-speakers N.")
+                if embedding_model == "community1":
+                    step(f"      Говорящих: {result.speaker_count}; окон эмбеддинга: {result.window_count}")
+                else:
+                    step(f"      Говорящих: {result.speaker_count}; окон эмбеддинга: {result.window_count}; "
+                         f"уверенность разделения: {result.confidence:.2f}")
+                    if result.speaker_count > 1 and result.confidence < 0.25:
+                        step("      ВНИМАНИЕ: голоса разделены неуверенно. Если число "
+                             "говорящих известно, укажите --num-speakers N.")
             except DiarizationError as e:
                 print(f"\nОшибка диаризации: {e}", file=sys.stderr)
                 return 1
@@ -277,14 +292,18 @@ def main() -> int:
             "Говорящих": str(len(stats)),
             "Отфильтровано сегментов": str(len(asr.dropped)),
         }
-        if diar_confidence is not None:
+        # community1 не считает силуэт (confidence всегда 0.0 — не сигнал,
+        # не показываем, чтобы не выглядело как «неуверенное» разделение).
+        if diar_confidence is not None and embedding_model != "community1":
             meta["Уверенность разделения"] = f"{diar_confidence:.2f}"
-        if diarize_on and diarize_backend == "neural" and speakers:
+        if diarize_on and diarize_backend == "neural" and embedding_model != "community1" and speakers:
             # Сегментация может считаться не на том же устройстве, что
             # эмбеддинги, — это должно быть видно в отчёте.
             meta["Устройство сегментации"] = result.segmentation_device
             meta["Реплик найдено"] = str(result.turn_count)
             meta["Наложение речи"] = f"{result.overlap_seconds:.1f} с"
+        elif diarize_on and embedding_model == "community1" and speakers:
+            meta["Устройство сегментации"] = result.segmentation_device
         if device.fallback_reason:
             meta["Откат устройства"] = device.fallback_reason
 

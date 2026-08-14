@@ -230,8 +230,14 @@ def _compile_model(model_path: Path, device: str):
     core.set_property({"CACHE_DIR": str(model_path.parent / ".ov_cache")})
     model = core.read_model(model_path)
     model.reshape({model.inputs[0].any_name: [1, 1, WINDOW_SAMPLES]})
+    # На GPU плагин по умолчанию считает в fp16. Для сегментации это
+    # заметно на границах: argmax по 7 powerset-классам иногда выбирает
+    # другой класс, когда два почти равны (замерено против PyTorch-эталона:
+    # в fp16 расходится ~0.09% кадро-меток, в fp32 — заметно меньше).
+    # NPU принимает только fp16, там подсказка игнорируется.
+    config = {"INFERENCE_PRECISION_HINT": "f32"} if device.upper().startswith("GPU") else {}
     try:
-        compiled = core.compile_model(model, device)
+        compiled = core.compile_model(model, device, config)
     except Exception as e:
         raise SegmentationError(
             f"Не удалось скомпилировать модель сегментации на {device}: {e}\n"

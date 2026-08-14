@@ -52,6 +52,15 @@ def _povey_window(size: int) -> np.ndarray:
     return np.power(hann, 0.85)
 
 
+def _hamming_window(size: int) -> np.ndarray:
+    # kaldi: hamming = 0.54 - 0.46*cos(2*pi*n/(N-1))
+    n = np.arange(size, dtype=np.float64)
+    return 0.54 - 0.46 * np.cos(2.0 * np.pi * n / (size - 1))
+
+
+_WINDOWS = {"povey": _povey_window, "hamming": _hamming_window}
+
+
 def _next_pow2(value: int) -> int:
     result = 1
     while result < value:
@@ -91,6 +100,7 @@ def compute_fbank(
     waveform: np.ndarray,
     sample_rate: int = SAMPLE_RATE,
     num_mel_bins: int = NUM_MEL_BINS,
+    window_type: str = "povey",
 ) -> np.ndarray:
     """
     Возвращает лог-мел-фильтрбанк формы (num_frames, num_mel_bins), float32.
@@ -99,6 +109,12 @@ def compute_fbank(
     работает со значениями шкалы int16, поэтому вход домножается на 32768:
     это влияет на абсолютный уровень лог-энергий, и WeSpeaker обучался
     именно в этой шкале.
+
+    `window_type` — "povey" (дефолт, под нашу текущую модель WeSpeaker
+    ECAPA-TDNN) или "hamming" (нужен для pyannote/speaker-diarization-
+    community-1 embedding: её kaldi.fbank настроен на window_type="hamming",
+    это единственное отличие препроцессинга от нашей текущей модели — см.
+    output/_pyannote_c1_eval/).
     """
     audio = np.asarray(waveform, dtype=np.float64).reshape(-1) * 32768.0
 
@@ -119,7 +135,7 @@ def compute_fbank(
     shifted = np.hstack([frames[:, :1], frames[:, :-1]])
     frames = frames - PREEMPHASIS * shifted
 
-    frames = frames * _povey_window(frame_length)[None, :]
+    frames = frames * _WINDOWS[window_type](frame_length)[None, :]
 
     fft_size = _next_pow2(frame_length)  # 512
     spectrum = np.fft.rfft(frames, n=fft_size, axis=1)
@@ -150,6 +166,7 @@ def fbank_for_npu(
     target_frames: int,
     sample_rate: int = SAMPLE_RATE,
     num_mel_bins: int = NUM_MEL_BINS,
+    window_type: str = "povey",
 ) -> tuple[np.ndarray, int]:
     """
     Готовит вход фиксированной формы (1, target_frames, num_mel_bins) для NPU.
@@ -157,8 +174,11 @@ def fbank_for_npu(
     Возвращает (тензор, число валидных кадров). NPU требует статических форм,
     поэтому короткие окна дополняются нулями ПОСЛЕ CMN — так паддинг остаётся
     нейтральным нулём в уже центрированном признаковом пространстве.
+
+    `window_type` — см. compute_fbank: "povey" (наша ECAPA-TDNN) или
+    "hamming" (community-1 WeSpeakerResNet34).
     """
-    features = compute_fbank(waveform, sample_rate, num_mel_bins)
+    features = compute_fbank(waveform, sample_rate, num_mel_bins, window_type=window_type)
     valid = min(len(features), target_frames)
     features = apply_cmn(features, valid_frames=valid)
 

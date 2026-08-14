@@ -40,6 +40,19 @@ diarization:
   backend: neural
   # Публичная негейтованная модель: токен HuggingFace не нужен.
   model_dir: "./models/wespeaker"
+  # embedding_model: "ecapa" (дефолт, WeSpeaker ECAPA-TDNN 512, строка выше) —
+  # или "community1" (честный перенос pyannote/speaker-diarization-community-1,
+  # CC-BY-4.0: наши сети на NPU/GPU через OpenVINO, но кластеризация и сборка
+  # границ — настоящий код pyannote.audio, вызван напрямую, не наш перенос).
+  # Заметно точнее на AMI (DER 10.9% против 12.6% у ecapa — см. README), но
+  # требует torch+pyannote.audio (pip install torch pyannote.audio) и
+  # huggingface-cli login с принятыми условиями модели — см. requirements.txt.
+  # backend/threshold/cluster_method/use_umap/cohort_path ниже при этом не
+  # используются: у community1 весь конвейер отдельный.
+  embedding_model: ecapa
+  # Каталог с embedding_resnet34_v2.onnx(.data) — нужен только при
+  # embedding_model: community1.
+  community1_model_dir: "./models/community1"
   # Как кластеризовать эмбеддинги в говорящих:
   #   agglomerative — по порогу расстояния (threshold ниже), как было раньше.
   #   hdbscan — плотностная кластеризация (нужен scikit-learn), число и

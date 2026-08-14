@@ -48,6 +48,7 @@ def main() -> int:
     parser.add_argument("--collar", type=float, default=0.25)
     parser.add_argument("--skip-overlap", action="store_true")
     parser.add_argument("--min-turn-s", type=float, default=0.20)
+    parser.add_argument("--embedding-model", choices=["ecapa", "community1"], default="ecapa")
     args = parser.parse_args()
 
     audio = prepare_audio(Path(args.audio), Path("./output/_ami_eval")).samples
@@ -71,6 +72,7 @@ def main() -> int:
             cohort_path=Path(args.cohort) if args.cohort else None,
             as_norm_threshold=args.as_norm_threshold,
             min_turn_s=args.min_turn_s,
+            embedding_model=args.embedding_model,
         )
     except DiarizationError as e:
         print(f"Ошибка диаризации: {e}", file=sys.stderr)
